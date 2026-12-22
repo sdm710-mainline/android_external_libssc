@@ -24,6 +24,13 @@
 
 #define MAX_RETRIES 100
 
+/*
+ * The sensor service answers the 'registry' poll in milliseconds, even
+ * when the registry is not available yet. Give up when no answer comes
+ * at all, for example when the sensor DSP is stuck.
+ */
+#define SERVICE_ANSWER_TIMEOUT_S 5
+
 enum {
 	PROP_NAME = 1,
 	PROP_UID_LOW = 2,
@@ -61,6 +68,7 @@ typedef struct _SSCSensorPrivate {
 	gboolean attr_populated;
 	gboolean service_available;
 	guint service_retries;
+	GSource *service_timeout;
 } SSCSensorPrivate;
 
 static void async_initable_iface_init (GAsyncInitableIface *iface);
@@ -70,7 +78,10 @@ G_DEFINE_TYPE_WITH_CODE (SSCSensor, ssc_sensor, G_TYPE_OBJECT,
 			 G_IMPLEMENT_INTERFACE (G_TYPE_ASYNC_INITABLE, async_initable_iface_init))
 
 static void
-wait_for_sensor_service (SSCSensor *self, GTask *task);
+wait_for_sensor_service (SSCSensor *self, ReportReceivedContext *ctx);
+
+static void
+service_timeout_stop (SSCSensorPrivate *priv);
 
 static void
 discover (SSCSensor *self, GTask *task);
@@ -293,6 +304,10 @@ report_received (SSCClient *self, guint32 msg_id, guint64 uid_high, guint64 uid_
 			return;
 		}
 
+		/* The sensor service answered the 'registry' poll */
+		if (g_strcmp0 (suid_msg->data_type, "registry") == 0)
+			service_timeout_stop (priv);
+
 		/* Intercept requests for service discovery first */
 		if (suid_msg != NULL && suid_msg->n_uid > 0 && g_strcmp0 (suid_msg->data_type, "registry") == 0) {
 			/* 'registry' sensor found, service available */
@@ -324,7 +339,7 @@ report_received (SSCClient *self, guint32 msg_id, guint64 uid_high, guint64 uid_
 
 			g_usleep(1 * G_USEC_PER_SEC);
 			g_debug ("'registry' sensor unavailable, retrying... (%d/%d)", priv->service_retries, MAX_RETRIES);
-			wait_for_sensor_service (ctx->sensor, ctx->task);
+			wait_for_sensor_service (ctx->sensor, ctx);
 			return;
 		}
 
@@ -596,23 +611,68 @@ discover (SSCSensor *self, GTask *task)
 /*****************************************************************************/
 
 static void
+service_timeout_stop (SSCSensorPrivate *priv)
+{
+	if (!priv->service_timeout)
+		return;
+
+	g_source_destroy (priv->service_timeout);
+	g_clear_pointer (&priv->service_timeout, g_source_unref);
+}
+
+static gboolean
+service_timeout_expired (gpointer user_data)
+{
+	ReportReceivedContext *ctx = user_data;
+	SSCSensorPrivate *priv = NULL;
+
+	priv = ssc_sensor_get_instance_private (ctx->sensor);
+	g_clear_pointer (&priv->service_timeout, g_source_unref);
+
+	g_signal_handler_disconnect (priv->client, priv->report_id);
+	priv->report_id = 0;
+
+	g_warning ("'registry' sensor did not answer within %d s, is the sensor DSP stuck?",
+		   SERVICE_ANSWER_TIMEOUT_S);
+	g_task_return_new_error (ctx->task, ssc_sensor_error_quark (), SSC_SENSOR_ERROR_NO_SERVICE,
+				 "Sensor service did not answer");
+	g_clear_object (&ctx->task);
+	g_slice_free (ReportReceivedContext, ctx);
+
+	return G_SOURCE_REMOVE;
+}
+
+static void
 wait_for_sensor_service_ready (SSCClient *self, GAsyncResult *result, gpointer user_data)
 {
+	ReportReceivedContext *ctx = user_data;
+	SSCSensorPrivate *priv = NULL;
 	GError *error = NULL;
-	GTask *task = G_TASK (user_data);
+
+	priv = ssc_sensor_get_instance_private (ctx->sensor);
 
 	if (!ssc_client_send_finish (self, result, &error)) {
-		g_task_return_error (task, error);
-		g_clear_object (&task);
+		g_signal_handler_disconnect (priv->client, priv->report_id);
+		priv->report_id = 0;
+
+		g_task_return_error (ctx->task, error);
+		g_clear_object (&ctx->task);
+		g_slice_free (ReportReceivedContext, ctx);
 		return;
 	}
 
 	/* Task completion will happen when sensor discovery is complete */
 	g_debug ("Polled 'registry' sensor for service availability");
+
+	/* Unless the sensor service never answers */
+	service_timeout_stop (priv);
+	priv->service_timeout = g_timeout_source_new_seconds (SERVICE_ANSWER_TIMEOUT_S);
+	g_source_set_callback (priv->service_timeout, service_timeout_expired, ctx, NULL);
+	g_source_attach (priv->service_timeout, g_task_get_context (ctx->task));
 }
 
 static void
-wait_for_sensor_service (SSCSensor *self, GTask *task)
+wait_for_sensor_service (SSCSensor *self, ReportReceivedContext *ctx)
 {
 	SSCSensorPrivate *priv = NULL;
 	SscSuidRequest msg;
@@ -643,9 +703,9 @@ wait_for_sensor_service (SSCSensor *self, GTask *task)
 			 SSC_SENSOR_UID_SUID_LOW,
 			 SSC_MSG_REQUEST_SUID,
 			 buf,
-			 g_task_get_cancellable (task),
+			 g_task_get_cancellable (ctx->task),
 			 (GAsyncReadyCallback)wait_for_sensor_service_ready,
-			 task); 
+			 ctx);
 }
 
 /*****************************************************************************/
@@ -683,7 +743,7 @@ client_ready (SSCClient *client, GAsyncResult *result, gpointer user_data)
 	/* Wait for sensor service before discovering sensor */
 	priv->service_available = FALSE;
 	priv->service_retries = 0;
-	wait_for_sensor_service (self, task);
+	wait_for_sensor_service (self, ctx);
 }
 
 static void
@@ -795,6 +855,7 @@ sensor_dispose (GObject *object)
 	if (priv->data_type)
 		g_free (priv->data_type);
 
+	service_timeout_stop (priv);
 	g_clear_object (&priv->client);
 }
 
