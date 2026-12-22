@@ -106,6 +106,7 @@ cc_binary {
         "libssc_glib_deps_defaults",
     ],
     srcs: ["src/libssc-cli.c"],
+    generated_headers: ["gen_libssc_version_h"],
     shared_libs: ["libssc_mainline"],
     local_include_dirs: ["src", "data"],
     header_libs: ["libssc_top_headers"],
